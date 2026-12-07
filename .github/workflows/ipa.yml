@@ -1,0 +1,98 @@
+# Builds the unsigned iOS IPA from this fork and attaches it to a pre-release.
+# The IPA carries no signature or provisioning profile: sign it yourself
+# (AltStore, Sideloadly, a free Apple ID, …) before installing.
+#
+# Start it by pushing a tag: git tag ipa-1.0.8-cjk.1 && git push fork ipa-1.0.8-cjk.1
+# (or re-run it from the Actions tab). Unlike release.yml it needs no secrets and
+# builds no Mac DMG or Sparkle appcast.
+name: Unsigned IPA
+
+on:
+  push:
+    tags: ['ipa-*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    # Same image as release.yml: the app links the iOS 27 SDK.
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode 27
+        run: |
+          xcode="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -vi beta | sort -V | tail -1)"
+          [[ -n "$xcode" ]] || { echo "::error::This runner image has no Xcode 27"; ls -d /Applications/Xcode*.app; exit 1; }
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Install Rust targets and tools
+        run: |
+          rustup target add aarch64-apple-darwin aarch64-apple-ios
+          brew install xcodegen
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.konan
+            ~/.cargo/registry
+            ~/.cargo/git
+            native-core/target
+          key: build-${{ runner.os }}-${{ hashFiles('native-core/Cargo.lock', '*.gradle.kts', 'shared/*.gradle.kts','gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: build-${{ runner.os }}-
+
+      - name: Build the unsigned IPA
+        run: |
+          version="$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"$/\1/p' AppleApp/project.yml | head -1)"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          # The host (darwin) slice is needed too: Swift bindings are generated from it.
+          NATIVE_TARGETS="aarch64-apple-darwin aarch64-apple-ios" scripts/build-native-core.sh
+          CONFIG=release scripts/build-shared-framework.sh
+          (cd AppleApp && xcodegen generate --spec project.yml)
+          BITCHORD_BUILD_REVISION="$(git rev-parse --short=12 HEAD)" \
+            scripts/package-ios-ipa.sh "$version" --output-dir build/ipa --overwrite
+          cd build/ipa && shasum -a 256 *.ipa > SHA256.txt && cat SHA256.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-ipa-${{ github.ref_name }}
+          path: build/ipa/
+          retention-days: 14
+
+      - name: Attach the IPA to a pre-release
+        if: startsWith(github.ref, 'refs/tags/ipa-')
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          rev="$(git rev-parse --short=12 HEAD)"
+          cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          Unofficial build of BitChord for Apple $VERSION from this fork, at \`$rev\`.
+
+          **Includes:** keep non-Latin letters when matching tracks to sources, so Japanese/Korean/Chinese titles are looked up in addons (bagumamartin/BitChord#23).
+
+          **The IPA is unsigned.** Sign it yourself before installing (AltStore, SideStore, Sideloadly or your own developer certificate). Check the download against \`SHA256.txt\`.
+
+          Not an official release. For official builds see https://github.com/bagumamartin/BitChord/releases.
+          NOTES
+          gh release view "$tag" >/dev/null 2>&1 && gh release delete "$tag" --yes
+          gh release create "$tag" --verify-tag --prerelease \
+            --title "BitChord $VERSION (unsigned IPA, $tag)" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            build/ipa/*.ipa build/ipa/SHA256.txt
