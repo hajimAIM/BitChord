@@ -1,0 +1,87 @@
+# Codemagic build of the unsigned iOS IPA for this fork.
+# Same steps as .github/workflows/ipa.yml, for when GitHub Actions is unavailable.
+#
+# Runs on a pushed ipa-* tag, or start it by hand on a tag or branch.
+# On a tag, the IPA is attached to a GitHub pre-release of that tag; this needs a
+# GITHUB_TOKEN (fine-grained, this repo only, Contents: read and write) in the
+# Codemagic environment group "github_release". Without a tag the IPA is only
+# kept as a Codemagic build artifact.
+workflows:
+  ios-unsigned-ipa:
+    name: Unsigned iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      java: 21
+      groups:
+        - github_release
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: 'ipa-*'
+    cache:
+      cache_paths:
+        - ~/.konan
+        - ~/.gradle/caches
+        - ~/.cargo/registry
+        - ~/.cargo/git
+        - native-core/target
+    scripts:
+      - name: Check Xcode
+        script: |
+          xcodebuild -version
+          major="$(xcodebuild -version | sed -n 's/^Xcode \([0-9]*\).*/\1/p')"
+          if [ "$major" -lt 27 ]; then
+            echo "This app needs Xcode 27 (iOS 27 SDK); the image has Xcode $major." >&2
+            ls -d /Applications/Xcode*.app >&2
+            exit 1
+          fi
+
+      - name: Install Rust and tools
+        script: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          echo "PATH=$HOME/.cargo/bin:$PATH" >> "$CM_ENV"
+          "$HOME/.cargo/bin/rustup" target add aarch64-apple-darwin aarch64-apple-ios
+          brew install xcodegen gh
+
+      - name: Build the unsigned IPA
+        script: |
+          version="$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"$/\1/p' AppleApp/project.yml | head -1)"
+          echo "VERSION=$version" >> "$CM_ENV"
+          # The host (darwin) slice is needed too: Swift bindings are generated from it.
+          NATIVE_TARGETS="aarch64-apple-darwin aarch64-apple-ios" scripts/build-native-core.sh
+          CONFIG=release scripts/build-shared-framework.sh
+          (cd AppleApp && xcodegen generate --spec project.yml)
+          BITCHORD_BUILD_REVISION="$(git rev-parse --short=12 HEAD)" \
+            scripts/package-ios-ipa.sh "$version" --output-dir build/ipa --overwrite
+          cd build/ipa && shasum -a 256 *.ipa > SHA256.txt && cat SHA256.txt
+
+      - name: Attach the IPA to a pre-release
+        script: |
+          tag="${CM_TAG:-}"
+          if [ -z "$tag" ]; then echo "Not a tag build: IPA kept as a Codemagic artifact only."; exit 0; fi
+          if [ -z "${GITHUB_TOKEN:-}" ]; then echo "GITHUB_TOKEN is not set: IPA kept as a Codemagic artifact only."; exit 0; fi
+          export GH_TOKEN="$GITHUB_TOKEN"
+          repo="hajimAIM/BitChord"
+          rev="$(git rev-parse --short=12 HEAD)"
+          cat > notes.md <<NOTES
+          Unofficial build of BitChord for Apple $VERSION from this fork, at \`$rev\`.
+
+          **Includes:** keep non-Latin letters when matching tracks to sources, so Japanese/Korean/Chinese titles are looked up in addons (bagumamartin/BitChord#23).
+
+          **The IPA is unsigned.** Sign it yourself before installing (AltStore, SideStore, Sideloadly or your own developer certificate). Check the download against \`SHA256.txt\`.
+
+          Not an official release. For official builds see https://github.com/bagumamartin/BitChord/releases.
+          NOTES
+          gh release view "$tag" --repo "$repo" >/dev/null 2>&1 && gh release delete "$tag" --repo "$repo" --yes
+          gh release create "$tag" --repo "$repo" --verify-tag --prerelease \
+            --title "BitChord $VERSION (unsigned IPA, $tag)" \
+            --notes-file notes.md \
+            build/ipa/*.ipa build/ipa/SHA256.txt
+    artifacts:
+      - build/ipa/*.ipa
+      - build/ipa/SHA256.txt
